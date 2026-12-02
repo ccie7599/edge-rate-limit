@@ -13,6 +13,7 @@ services:
       REGION: us
       RL_TOKEN: local-example-token
       MAX_WINDOW_SEC: "600"
+      FLUSH_MS: "20"  # slew enforces per second; see docs/decisions.md 7
       JETSTREAM_DIR: /data/js
       NATS_CLUSTER_PORT: "6222"
       NATS_ROUTES: nats-route://us:6222,nats-route://eu:6222,nats-route://ap:6222

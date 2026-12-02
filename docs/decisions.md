@@ -66,3 +66,30 @@ stays blocked until it backs off, instead of being let through again in bursts.
 For a strongly consistent limit, the adapter could forward each key to a single owner node. That
 costs an inter-region round trip on most requests and makes resharding an event. Worth revisiting
 only for a policy that can't tolerate a few hundred milliseconds of convergence.
+
+## 7. Slew limits: admitted traffic only, clock-aligned intervals, capped reference
+
+A slew limit's ceiling for an interval is `max(floor, reference + step)`, where the reference is the key's
+admitted rate in the previous interval (busiest one-second bucket, or the average). The design choices:
+
+- **Count only admitted requests toward the reference.** The opposite of decision 5: if refused requests
+  counted, a caller hammering at 5,000 TPS would raise its own ceiling. Offered traffic is kept
+  separately, for reporting.
+- **Intervals aligned to the Unix clock.** Every region recalculates on the same boundary with no
+  coordination, and the ceiling moves in steps, matching how the limit is usually described ("100 TPS
+  more per minute"). A continuous ramp (about 1.7 TPS more every second) is a possible variant.
+- **Busiest second by default.** A caller that starts late in an interval would get little credit from
+  the average; with `peak` it's credited with the rate it actually reached.
+- **Each bucket counts as at most its allowance.** Regions see each other's admissions one flush plus
+  the network delay late, so a caller sending through several regions gets a little over the ceiling
+  within a second. Without a cap, that excess becomes next interval's reference and the ceiling rises
+  faster than `step` (measured: about +150 per interval instead of +100). Each node records the
+  allowance it enforced per bucket and counts no more than that.
+- **Shorter flush.** Rate windows are minutes long, so 100 ms of lag is noise. Slew compares within
+  one-second buckets, so lag is a real fraction of the bucket. In a local three-region test at
+  1,000 TPS, `FLUSH_MS=100` admitted 10-18% over the ceiling; `FLUSH_MS=20` admitted within 1%. Between
+  continents, add the one-way latency. JetStream load at 20 ms is 50 messages/s per adapter.
+- **Why not an edge KV store.** Per-request counting is almost all writes, and per-second enforcement
+  needs other regions' counts within a fraction of a second. Akamai EdgeKV is built for read-heavy data
+  with writes that propagate in up to about 10 seconds, so it can't hold these counters. It is a good
+  fit for per-client slew settings (step, floor, exemptions) that the EdgeWorker reads.

@@ -37,6 +37,7 @@ import (
 	"github.com/ccie7599/edge-rate-limit/internal/counter"
 	"github.com/ccie7599/edge-rate-limit/internal/natsembed"
 	"github.com/ccie7599/edge-rate-limit/internal/replicate"
+	"github.com/ccie7599/edge-rate-limit/internal/slew"
 )
 
 func main() {
@@ -67,7 +68,8 @@ func main() {
 	m := newMetrics(reg)
 
 	store := counter.New()
-	rep, err := replicate.New(nc, store, replicate.Config{
+	slews := slew.New(maxWindow)
+	rep, err := replicate.New(nc, replicate.Mux{Rate: store, Slew: slews, SlewPrefix: slew.Prefix}, replicate.Config{
 		Node:      node,
 		Region:    envOr("REGION", node),
 		Flush:     time.Duration(envInt("FLUSH_MS", 100)) * time.Millisecond,
@@ -96,13 +98,14 @@ func main() {
 
 	go func() {
 		for range time.Tick(30 * time.Second) {
-			m.keys.Set(float64(store.GC(time.Now())))
+			now := time.Now()
+			m.keys.Set(float64(store.GC(now) + slews.GC(now)))
 		}
 	}()
 
 	srv := api.New(store, rep, os.Getenv("RL_TOKEN"), maxWindow, func() map[string]any {
 		return map[string]any{"ok": true, "node": node, "region": os.Getenv("REGION"), "replicating": replicating.Load(), "replay_caught_up": rep.CaughtUp()}
-	}, reg)
+	}, reg).WithSlew(slews)
 	srv.Region = os.Getenv("REGION")
 	mux := http.NewServeMux()
 	srv.Routes(mux)

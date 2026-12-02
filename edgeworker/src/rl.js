@@ -189,7 +189,14 @@ export async function buildHits(policies, ctx) {
     }
     if (missing) continue;
     const digest = await ctx.deps.subtle.digest('SHA-256', utf8Bytes(p.id + SEP + parts.join(SEP)));
-    hits.push({ policy: p.id, key: hex(digest).slice(0, 32), limit: p.limit, window: p.window, cost: p.cost || 1 });
+    const key = hex(digest).slice(0, 32);
+    if (p.type === 'slew') {
+      // Slew: the ceiling is the key's admitted rate last interval plus step (TPS).
+      hits.push({ type: 'slew', policy: p.id, key, step: p.step, floor: p.floor || p.step, interval: p.interval || 60,
+        bucket_ms: p.bucketMs || 1000, hold: p.hold || 1, reference: p.reference || 'peak', cost: p.cost || 1 });
+    } else {
+      hits.push({ policy: p.id, key, limit: p.limit, window: p.window, cost: p.cost || 1 });
+    }
   }
   return hits;
 }
@@ -240,6 +247,10 @@ export function decide(result, policies) {
     region: result && result.region, rtt: result && result.rtt_ms, connSeq: result && result.conn_seq };
   if (!result || result.error || !Array.isArray(result.results)) return out;
   for (const r of result.results) {
+    // Slew state for headers: the tightest ceiling among matched slew policies.
+    if (r.type === 'slew' && (!out.slew || r.ceiling_tps < out.slew.ceiling)) {
+      out.slew = { policy: r.policy, ceiling: r.ceiling_tps, nextStep: r.next_step };
+    }
     if (!r.blocked) continue;
     if (mode[r.policy] === 'enforce') {
       out.block = true;
@@ -260,6 +271,7 @@ export function summary(decision, hits) {
   const s = decision.error ? ['err=' + decision.error, 'n=' + hits.length] : ['n=' + hits.length];
   if (decision.enforced.length) s.push('block=' + decision.enforced.join(','));
   if (decision.shadowed.length) s.push('shadow=' + decision.shadowed.join(','));
+  if (decision.slew) s.push('ceil=' + decision.slew.ceiling);
   if (decision.region) s.push('rg=' + decision.region);
   if (decision.rtt) s.push('rtt=' + decision.rtt);
   if (decision.connSeq) s.push('new=' + (decision.connSeq === 1 ? 1 : 0));
@@ -267,10 +279,15 @@ export function summary(decision, hits) {
 }
 
 export function tooMany(cfg, decision) {
-  const body = JSON.stringify({ error: 'rate_limited', retry_after: decision.retryAfter });
-  return {
-    status: cfg.blockStatus || 429,
-    headers: { 'Content-Type': ['application/json'], 'Retry-After': [String(decision.retryAfter)], 'Cache-Control': ['no-store'] },
-    body,
-  };
+  const slewOnly = decision.slew && decision.enforced.every((p) => p === decision.slew.policy);
+  const payload = { error: slewOnly ? 'slew_limited' : 'rate_limited', retry_after: decision.retryAfter };
+  const headers = { 'Content-Type': ['application/json'], 'Retry-After': [String(decision.retryAfter)], 'Cache-Control': ['no-store'] };
+  if (decision.slew) {
+    // Tell the caller how fast it may send now and when that rises.
+    payload.ceiling_tps = decision.slew.ceiling;
+    payload.next_step = decision.slew.nextStep;
+    headers['X-Slew-Ceiling'] = [String(decision.slew.ceiling)];
+    headers['X-Slew-Next-Step'] = [String(decision.slew.nextStep)];
+  }
+  return { status: cfg.blockStatus || 429, headers, body: JSON.stringify(payload) };
 }

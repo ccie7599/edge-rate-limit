@@ -43,6 +43,15 @@ function fakeDeps({ adapterMode = 'ok' } = {}) {
         let retry = 0;
         const results = req.hits.map((h) => {
           const id = h.policy + '|' + h.key;
+          if (h.type === 'slew') {
+            // One bucket that never rolls over: the floor is the allowance.
+            const adm = counts.get(id) || 0;
+            const ok = adm + h.cost <= h.floor;
+            if (ok) counts.set(id, adm + h.cost);
+            if (!ok) { blocked = true; retry = Math.max(retry, 1); }
+            return { policy: h.policy, type: 'slew', count: ok ? adm + h.cost : adm, limit: h.floor, blocked: !ok,
+              retry_after: ok ? 0 : 1, ceiling_tps: h.floor, reference_tps: 0, next_step: 37 };
+          }
           const c = (counts.get(id) || 0) + h.cost;
           counts.set(id, c);
           const b = c > h.limit;
@@ -211,6 +220,48 @@ test('responseProvider: shadow runs alongside origin and annotates the response'
   assert.match(resp.headers['X-RL-Result'][0], /^n=1;shadow=ip;rg=test;rtt=12.5;new=1$/);
   assert.equal(resp.headers['content-length'], undefined, 'unsafe headers stripped');
   assert.equal(calls.origin.length, 1);
+});
+
+test('slew: sends slew hits, refuses over the ceiling with ceiling headers', async () => {
+  const { deps, calls } = fakeDeps();
+  const h = createHandlers(cfg([
+    { id: 'pay-slew', type: 'slew', match: { paths: ['/v1/payments'] }, key: ['jwt:client_id'], step: 100, floor: 3, interval: 60, mode: 'enforce' },
+  ]), deps);
+  const auth = { Authorization: 'Bearer ' + unsignedJwt({ client_id: 'merchant-1' }) };
+  const statuses = [];
+  let last;
+  for (let i = 0; i < 4; i++) {
+    last = fakeRequest({ path: '/v1/payments', method: 'POST', headers: auth });
+    await h.onClientRequest(last);
+    statuses.push(last.responded ? last.responded.status : 200);
+  }
+  assert.deepEqual(statuses, [200, 200, 200, 429]);
+  const hit = calls.adapter[0].hits[0];
+  assert.equal(hit.type, 'slew');
+  assert.equal(hit.step, 100);
+  assert.equal(hit.interval, 60);
+  assert.equal(hit.bucket_ms, 1000);
+  assert.equal(hit.reference, 'peak');
+  assert.equal(hit.limit, undefined);
+  const r = last.responded;
+  assert.equal(r.headers['Retry-After'][0], '1');
+  assert.equal(r.headers['X-Slew-Ceiling'][0], '3');
+  assert.equal(r.headers['X-Slew-Next-Step'][0], '37');
+  assert.deepEqual(JSON.parse(r.body), { error: 'slew_limited', retry_after: 1, ceiling_tps: 3, next_step: 37 });
+  assert.match(r.headers['X-RL-Result'][0], /block=pay-slew;ceil=3/);
+});
+
+test('slew in shadow mode reports the ceiling but never blocks', async () => {
+  const { deps } = fakeDeps();
+  const h = createHandlers(cfg([
+    { id: 'pay-slew', type: 'slew', key: ['header:X-Client-Id'], step: 1, floor: 1, mode: 'shadow' },
+  ]), deps);
+  for (let i = 0; i < 3; i++) {
+    const req = fakeRequest({ headers: { 'X-Client-Id': 'm2' } });
+    await h.onClientRequest(req);
+    assert.equal(req.responded, null);
+    if (i === 2) assert.match(req.vars.PMUSER_RL_RESULT, /shadow=pay-slew;ceil=1/);
+  }
 });
 
 test('b64url decoder handles padding-free input', () => {

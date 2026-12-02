@@ -29,8 +29,6 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
-
-	"github.com/ccie7599/edge-rate-limit/internal/counter"
 )
 
 const (
@@ -76,7 +74,7 @@ type Replicator struct {
 	cfg     Config
 	hooks   Hooks
 	js      nats.JetStreamContext
-	store   *counter.Store
+	store   Merger
 	pending [pendingShards]pendingShard
 	start   time.Time
 
@@ -88,7 +86,28 @@ type Replicator struct {
 	done chan struct{}
 }
 
-func New(nc *nats.Conn, store *counter.Store, cfg Config, hooks Hooks) (*Replicator, error) {
+// Merger takes remote deltas. *counter.Store is one; Mux routes slew ids to a
+// slew store and everything else to the rate-limit counters.
+type Merger interface {
+	Add(id string, window time.Duration, slot int64, n uint32, now time.Time)
+}
+
+// Mux sends ids with SlewPrefix to Slew and the rest to Rate.
+type Mux struct {
+	Rate       Merger
+	Slew       Merger
+	SlewPrefix string
+}
+
+func (m Mux) Add(id string, window time.Duration, slot int64, n uint32, now time.Time) {
+	if m.Slew != nil && strings.HasPrefix(id, m.SlewPrefix) {
+		m.Slew.Add(id, window, slot, n, now)
+		return
+	}
+	m.Rate.Add(id, window, slot, n, now)
+}
+
+func New(nc *nats.Conn, store Merger, cfg Config, hooks Hooks) (*Replicator, error) {
 	if cfg.Flush <= 0 {
 		cfg.Flush = 100 * time.Millisecond
 	}

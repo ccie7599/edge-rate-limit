@@ -1,6 +1,6 @@
 # Edge rate limit
 
-Global, per-user rate limits at the Akamai edge. An EdgeWorker builds a key from anything in the
+Global, per-user rate limits and slew limits at the Akamai edge. An EdgeWorker builds a key from anything in the
 request, including JWT claims and POST body fields. Regional counters share their counts over
 [NATS](https://nats.io), so one user has one count worldwide.
 
@@ -21,6 +21,77 @@ is that code, plus the counting layer behind it.
 | **Modes** | `enforce` or `shadow`, per policy |
 | **Block lifts** | As soon as the rolling count drops under the limit. Blocked attempts still count. |
 | **Failure** | Fails open. A slow or unavailable counter never fails a request. |
+
+## Slew control
+
+A slew limit caps how fast a caller's traffic grows, not how much it sends. It's for backends that
+handle any volume as long as it ramps gradually, so autoscaling has time to catch up. A caller may
+send 10 TPS or 10,000 TPS; what it can't do is jump from one to the other.
+
+In each interval (default one minute, aligned to the clock so every region agrees) a key's ceiling is
+
+```
+ceiling = max(floor, admitted rate in the previous interval + step)
+```
+
+where the admitted rate is the busiest second (`peak`, default) or the average (`mean`). Requests over
+the ceiling get a 429 with `Retry-After: 1`, `X-Slew-Ceiling` and `X-Slew-Next-Step` (seconds until the
+ceiling is recalculated).
+
+| | Rate limit | Slew limit |
+|---|---|---|
+| **Caps** | Requests per window | Growth in TPS per interval |
+| **A caller at 10,000 TPS for an hour** | Blocked, if over the limit | Allowed |
+| **A caller jumping from 50 to 1,000 TPS** | Allowed, if under the limit | Held to 150, then +100 per interval |
+| **Refused requests** | Count, so hammering stays blocked | Don't count, so hammering doesn't raise the ceiling |
+| **Measured over** | Sliding window, up to `MAX_WINDOW_SEC` | 1 s buckets (`bucketMs`), compared per interval |
+| **After a lull** | Window drains, caller is allowed again | Ceiling falls back to `floor`; `hold` keeps it up for N intervals |
+
+```js
+{
+  id: 'payments-slew',
+  type: 'slew',
+  match: { paths: ['/v1/payments*'], methods: ['POST'] },
+  key: ['jwt:client_id'],
+  step: 100,        // TPS added per interval
+  floor: 100,       // ceiling with no recent traffic
+  interval: 60,     // seconds
+  bucketMs: 1000,   // rate measurement granularity
+  hold: 1,          // intervals of history the ceiling is built from
+  reference: 'peak',
+  mode: 'shadow',
+}
+```
+
+Slew and rate policies can match the same request; the worker sends both in one adapter call. The
+counters share the same delta streams. See [decision 7](docs/decisions.md) for the design.
+
+### Try it: slew across three regions
+
+With the three adapters from the example below running, two clients send through all three regions in
+turn. Intervals are shortened to 10 s (`INTERVAL=60` for real minutes).
+
+```bash
+node examples/slew/run.js
+```
+
+```
+interval  client   offered TPS  ceiling TPS  admitted/s  429/s
+      t0  steady           100          100         100      0
+      t0  spike             50          100          50      0
+      t1  steady           200          200         199      0
+      t1  spike           1000          150         150    845
+      t2  steady           400          300         300     98
+      t2  spike           1000          250         250    745
+      t3  steady           400          400         398      0
+      t3  spike           1000          350         350    645
+      t4  steady           400          500         398      0
+      t4  spike           1000          450         454    541
+```
+
+`steady` doubles at t2 and is held to 300; at t3 it's allowed 400 and is never limited again. `spike`
+jumps from 50 to 1,000 and climbs 100 TPS per interval. That run used `FLUSH_MS=20`: slew enforces per
+second, so replication lag matters more than for minute-long windows (see decision 7).
 
 ## How NATS is used
 
@@ -122,6 +193,7 @@ curl -s -H 'X-RL-Token: t' \
 | Endpoint | |
 |---|---|
 | `POST /v1/rl/hit` | Count hits and return each count and decision. Needs `X-RL-Token`. |
+| `GET /v1/slew/peek?policy=&key=&span=` | This node's per-second history for a slew key and its ceiling now. **Unauthenticated**, like peek. |
 | `GET /v1/rl/peek?policy=&key=` | This node's count for a key, without counting a hit. **Unauthenticated**: keys are hashes, but restrict it at your network edge if you don't need it. |
 | `GET /v1/health` | Node and replication status |
 | `GET /metrics` | Prometheus metrics. Also unauthenticated. |
@@ -133,8 +205,8 @@ curl -s -H 'X-RL-Token: t' \
 | `HTTP_ADDR` | `:8080` | |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | | Serve HTTPS |
 | `RL_TOKEN` | | Shared secret from the EdgeWorker. Empty disables auth. |
-| `MAX_WINDOW_SEC` | `3600` | Longest policy window, and the stream's `MaxAge` |
-| `FLUSH_MS` | `100` | Delta publish interval |
+| `MAX_WINDOW_SEC` | `3600` | Longest policy window, and the stream's `MaxAge`. Must cover a slew policy's `(hold + 1) × interval`. |
+| `FLUSH_MS` | `100` | Delta publish interval. Use about `20` for slew policies. |
 | `STREAM_REPLICAS` | `1` | Replicas of the region's stream, within the region |
 | `JETSTREAM_DIR` | `/var/lib/rl/js` | |
 | `NATS_CLIENT_PORT` | `4222` | |
@@ -158,7 +230,10 @@ This is a working prototype, not a supported product.
 - Every request pays one edge-to-counter call, and coverage depends on where you place regions.
 - Failing open means an over-limit caller gets through whenever the counter doesn't answer in time.
 - A caller spraying many regions at once can overshoot by about rate × convergence delay.
-- Every node holds every live key worldwide, so memory scales with distinct keys.
+- Every node holds every live key worldwide, so memory scales with distinct keys. A slew key holds
+  `(hold + 1) × interval` seconds of per-second buckets, about 120 for the defaults.
+- Slew limits can be exceeded within a second by about rate × replication lag when a caller sends
+  through several regions at once. The excess doesn't raise the next ceiling.
 - JWT signature verification is unit-tested under Node but hasn't run on a live EdgeWorker. Test
   `crypto.subtle` with your key type in a sandbox first.
 - Tested with one node per region. Multi-node regions (`STREAM_REPLICAS=3`) are the intended

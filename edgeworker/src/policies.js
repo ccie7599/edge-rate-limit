@@ -11,6 +11,11 @@
 //   jwt:<claim>     claim from the bearer JWT (dot path); set jwt.verify for anti-spoofing
 //   body:<field>    JSON (dot path) or form field; responseProvider bundle only
 //   const:<value>   literal, for a single shared bucket
+//
+// type: 'slew' policies cap how fast a key's traffic may grow rather than how
+// much it may send. In each interval the key may send up to its admitted rate
+// in the previous interval plus `step` TPS (at least `floor`), measured in
+// `bucketMs` buckets. Over that: 429 with X-Slew-Ceiling and X-Slew-Next-Step.
 
 export default {
   adapter: {
@@ -34,6 +39,20 @@ export default {
   blockStatus: 429,
 
   policies: [
+    {
+      // Slew control for a payments API: each client may add 100 TPS per minute.
+      id: 'payments-slew',
+      type: 'slew',
+      match: { hosts: ['api.example.com'], paths: ['/v1/payments*'], methods: ['POST'] },
+      key: ['jwt:client_id'],
+      step: 100, // TPS the ceiling may rise per interval
+      floor: 100, // ceiling for a client with no recent traffic
+      interval: 60, // seconds; ceilings change on minute boundaries
+      bucketMs: 1000, // rate measured per second
+      hold: 1, // intervals of history; raise it so a short lull doesn't reset the ceiling
+      reference: 'peak', // 'peak' (busiest second last interval) or 'mean'
+      mode: 'shadow',
+    },
     {
       // Credential stuffing: logins per client IP.
       id: 'login-ip',

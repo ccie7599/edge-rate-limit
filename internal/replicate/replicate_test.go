@@ -12,6 +12,7 @@ import (
 
 	"github.com/ccie7599/edge-rate-limit/internal/counter"
 	"github.com/ccie7599/edge-rate-limit/internal/natsembed"
+	"github.com/ccie7599/edge-rate-limit/internal/slew"
 )
 
 func TestCodecRoundTrip(t *testing.T) {
@@ -187,5 +188,60 @@ func TestLateRegionIsDiscovered(t *testing.T) {
 	syd.hit("search:u", 3)
 	for _, n := range nodes {
 		waitCount(t, n, "search:u", 10, 5*time.Second) // existing regions discover RL_D_SYD
+	}
+}
+
+// Slew counters ride the same streams: a caller's admissions in one region
+// fill the shared per-second allowance in the others.
+func TestSlewAcrossRegions(t *testing.T) {
+	nodes := startCluster(t, []string{"ord", "fra", "syd"}, t.TempDir())
+	slews := make([]*slew.Store, len(nodes))
+	for i, n := range nodes {
+		slews[i] = slew.New(10 * time.Minute)
+		rep, err := New(n.nc, Mux{Rate: n.store, Slew: slews[i], SlewPrefix: slew.Prefix},
+			Config{Node: n.name, Region: n.name, Flush: 20 * time.Millisecond, MaxWindow: 10 * time.Minute, Discover: 200 * time.Millisecond}, Hooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
+			if err = rep.Start(); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s start: %v", n.name, err)
+			}
+		}
+		n.rep = rep
+	}
+	defer func() {
+		for _, n := range nodes {
+			n.rep.Stop()
+			n.nc.Close()
+			n.ns.Shutdown()
+		}
+	}()
+
+	// 10 s buckets so the test can't straddle one; floor 1 TPS = 10 per bucket.
+	sp := slew.Spec{Step: 1, Floor: 1, Interval: 60 * time.Second, Bucket: 10 * time.Second}
+	id := slew.ID("pay", "c1")
+	for time.Now().UnixMilli()%10_000 > 6_000 {
+		time.Sleep(100 * time.Millisecond) // start early in a bucket
+	}
+	admit := func(i, k int) {
+		for j := 0; j < k; j++ {
+			r := slews[i].Hit(id, sp, 1, time.Now())
+			w := time.Duration(r.BucketMs) * time.Millisecond
+			nodes[i].rep.Record(slew.OfferedID(id), w, r.Bucket, 1)
+			if r.Admitted {
+				nodes[i].rep.Record(slew.AdmittedID(id), w, r.Bucket, 1)
+			}
+		}
+	}
+	admit(0, 6)
+	time.Sleep(500 * time.Millisecond)
+	admit(1, 4) // fra now holds 10 of 10
+	time.Sleep(500 * time.Millisecond)
+	if r := slews[2].Hit(id, sp, 1, time.Now()); r.Admitted || r.Count != 10 {
+		t.Fatalf("syd should see the bucket full from ord+fra: %+v", r)
 	}
 }
