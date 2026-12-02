@@ -176,7 +176,7 @@ Start with `request` unless you need body keys. The property needs a few variabl
 ## The adapter
 
 ```bash
-# Build and test (Go 1.25)
+# Build and test (Go 1.26)
 go test ./...
 CGO_ENABLED=0 go build -o bin/ ./cmd/...
 
